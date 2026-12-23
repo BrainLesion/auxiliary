@@ -11,6 +11,7 @@ Auxiliary is a Python package providing utility functions for medical image proc
 - **Image Normalization**: Percentile-based and windowing normalization methods
 - **Format Conversion**: DICOM to NIfTI and NIfTI to DICOM conversion
 - **Path Utilities**: Robust path handling with the turbopath module
+- **Zenodo Downloads**: Fetching model weights and other assets from Zenodo, with retries and checksum verification
 
 ## Installation
 
@@ -106,6 +107,37 @@ windowed_image = normalizer.normalize(image_array)
 ```
 
 
+
+### Zenodo Downloads
+
+```python
+from auxiliary.zenodo import fetch_record, download_file
+
+# Keep the latest version of a record in weights/<record_id>_v<version>/.
+# Downloads only when missing or outdated; falls back to the local copy if Zenodo is unreachable.
+weights_dir = fetch_record("16535633", "weights", label="SynthStrip weights")
+
+# Download a single file. The MD5 is optional: by default, the file is
+# verified against the checksum Zenodo sends along with it.
+download_file(
+    "https://zenodo.org/api/records/2540695/files/0.model/content",
+    "model_weights/0.model",
+    md5="46ed703cae7611c4f3a60d7b9d8fd666",
+)
+```
+
+While downloading, a single line shows the progress:
+
+```
+SynthStrip weights:  42% [########------------] 11.9 MB / 28.3 MB, 5.1 MB/s, ETA 0:00:03
+```
+
+Set `verbosity=0` to only see warnings, or `verbosity=2` to log every step. Without a terminal (e.g. in cluster logs), progress is logged every 30 seconds instead.
+
+- **Verified:** a download only succeeds if its MD5 matches. Corrupt files are downloaded again, and files without a checksum are refused.
+- **Retried:** rate limiting (HTTP 429, honouring `Retry-After`), server errors and dropped connections are retried, resuming where the download stopped.
+- **Safe:** files are staged in a temporary location, so a failed download never leaves partial files behind or replaces a working local copy.
+- **Errors:** every failure (network, checksum, disk full, missing permissions, ...) raises `ZenodoException`. `fetch_record` only raises it if there is no local copy to fall back to.
 
 ## Citation
 
