@@ -2,6 +2,7 @@ import errno
 import hashlib
 import io
 import json
+import os
 import socket
 import ssl
 import threading
@@ -113,7 +114,21 @@ def zip_bytes(members):
 
 
 def entries(folder):
-    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*"))
+    """Everything in ``folder``, except for the markers of complete records."""
+    return sorted(
+        p.relative_to(folder).as_posix()
+        for p in folder.rglob("*")
+        if p.name != zenodo.MARKER_NAME
+    )
+
+
+def make_folder(path, files, marker=False):
+    path.mkdir()
+    for name, data in files.items():
+        (path / name).write_bytes(data)
+    if marker:
+        (path / zenodo.MARKER_NAME).touch()
+    return path
 
 
 @pytest.fixture
@@ -314,10 +329,52 @@ def test_fetch_record_downloads(fake, tmp_path):
 
 
 def test_fetch_record_folder_permissions(fake, tmp_path):
-    serve_record(fake, RID, "1.0.0", {"a.txt": b"A"})
+    files = {"a.txt": b"A", "b.zip": zip_bytes({"sub/b.txt": b"B"})}
+    serve_record(fake, RID, "1.0.0", files)
+    umask = os.umask(0o077)
+    try:
+        folder = fetch_record(RID, tmp_path)
+    finally:
+        os.umask(umask)
+    for path in [folder, folder / "sub"]:
+        assert path.stat().st_mode & 0o777 == 0o755
+    for path in [folder / "a.txt", folder / "sub/b.txt"]:
+        assert path.stat().st_mode & 0o777 == 0o644
+
+
+def test_nested_zips_are_extracted_next_to_themselves(fake, tmp_path):
+    folds = {f"fold{i}/w.zip": zip_bytes({"model.pt": b"%d" % i}) for i in (0, 1)}
+    serve_record(fake, RID, "1.0.0", {"bundle.zip": zip_bytes(folds)})
     folder = fetch_record(RID, tmp_path)
-    assert folder.stat().st_mode & 0o777 == 0o755
-    assert (folder / "a.txt").stat().st_mode & 0o777 == 0o644
+    assert (folder / "fold0/model.pt").read_bytes() == b"0"
+    assert (folder / "fold1/model.pt").read_bytes() == b"1"
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"a.zip": {"model.pt": b"0"}, "b.zip": {"model.pt": b"1"}},
+        {"a.zip": {"model.pt": b"0"}, "model.pt": b"1"},  # in either order
+        {"model.pt": b"1", "a.zip": {"model.pt": b"0"}},
+        {"a.zip": {"x": b"file"}, "b.zip": {"x/model.pt": b"folder"}},
+    ],
+)
+def test_clashing_files_are_refused(fake, tmp_path, files):
+    files = {k: zip_bytes(v) if isinstance(v, dict) else v for k, v in files.items()}
+    serve_record(fake, RID, "1.0.0", files)
+    with pytest.raises(ZenodoException):
+        fetch_record(RID, tmp_path)
+    assert entries(tmp_path) == []
+
+
+def test_harmless_clashes_are_accepted(fake, tmp_path):
+    shared = {"LICENSE": b"L"}
+    files = {
+        "a.zip": zip_bytes({**shared, ".DS_Store": b"1", "__MACOSX/._x": b"1"}),
+        "b.zip": zip_bytes({**shared, ".DS_Store": b"2", "__MACOSX/._x": b"2"}),
+    }
+    serve_record(fake, RID, "1.0.0", files)
+    assert "LICENSE" in entries(fetch_record(RID, tmp_path))
 
 
 def test_fetch_record_extracts_nested_zips(fake, tmp_path):
@@ -436,6 +493,113 @@ def test_latest_local_folder_sorts_versions_numerically(tmp_path):
         (tmp_path / f"{RID}_v{version}" / "f").write_bytes(b"")
     (tmp_path / f"{RID}_v2.0.0").mkdir()  # empty folders are ignored
     assert zenodo._latest_local_folder(tmp_path, RID).name == f"{RID}_v1.10.0"
+
+
+def test_non_numeric_versions_sort_before_numeric_ones(tmp_path):
+    for version in ["beta", "2024-01", "0.1"]:
+        make_folder(tmp_path / f"{RID}_v{version}", {"f": b""}, marker=True)
+    assert zenodo._latest_local_folder(tmp_path, RID).name == f"{RID}_v0.1"
+    (tmp_path / f"{RID}_v0.1" / "f").unlink()
+    (tmp_path / f"{RID}_v0.1" / zenodo.MARKER_NAME).unlink()
+    assert zenodo._latest_local_folder(tmp_path, RID).name == f"{RID}_vbeta"
+
+
+@pytest.mark.parametrize("name", ["weights_validation", "weights_v2_experiments"])
+def test_unrelated_folders_are_not_touched(fake, sleeps, tmp_path, name):
+    unrelated = make_folder(tmp_path / name, {"mine.txt": b"M"})
+    serve_record(fake, RID, "3.0.0", {"model.pt": b"W"})
+    folder = fetch_record(RID, tmp_path, folder_prefix="weights")
+    assert folder.name == "weights_v3.0.0"
+    assert (unrelated / "mine.txt").read_bytes() == b"M"
+
+
+def test_unrelated_folder_is_not_a_fallback(fake, sleeps, tmp_path):
+    make_folder(tmp_path / "weights_validation", {"mine.txt": b"M"})
+    fake.add(f"{API}/{RID}", URLError("offline"))
+    with pytest.raises(ZenodoException, match="offline"):
+        fetch_record(RID, tmp_path, folder_prefix="weights")
+
+
+def test_non_numeric_version_is_updated_and_used_offline(fake, sleeps, tmp_path):
+    fake.add(f"{API}/{RID}", record(RID, "beta", {"a.txt": b"A"}))
+    fake.add(file_url(RID, "a.txt"), b"A", b"new")
+    beta = fetch_record(RID, tmp_path)
+    zenodo.clear_cache()
+    fake.routes[f"{API}/{RID}"] = [URLError("offline")]
+    assert fetch_record(RID, tmp_path) == beta
+    zenodo.clear_cache()
+    fake.routes[f"{API}/{RID}"] = [record(RID, "1.0.0", {"a.txt": b"new"})]
+    assert fetch_record(RID, tmp_path).name == f"{RID}_v1.0.0"
+    assert not beta.exists()
+
+
+@pytest.mark.parametrize(
+    "leftovers",
+    [
+        {"w.zip": b"partial", "a.txt": b"A"},  # killed while extracting
+        {"a.txt": b""},  # truncated
+        {"model.pt": b"W"},  # a.txt is missing
+    ],
+)
+def test_incomplete_legacy_folder_is_repaired(fake, tmp_path, leftovers):
+    legacy = make_folder(tmp_path / f"{RID}_v1.0.0", leftovers)
+    files = {"w.zip": zip_bytes({"model.pt": b"W"}), "a.txt": b"A"}
+    serve_record(fake, RID, "1.0.0", files)
+    assert fetch_record(RID, tmp_path) == legacy
+    assert entries(tmp_path) == [
+        legacy.name,
+        f"{legacy.name}/a.txt",
+        f"{legacy.name}/model.pt",
+    ]
+    assert (legacy / "a.txt").read_bytes() == b"A"
+
+
+def test_incomplete_legacy_folder_is_not_a_fallback(fake, sleeps, tmp_path):
+    legacy = make_folder(tmp_path / f"{RID}_v1.0.0", {"a.txt": b""})
+    fake.add(f"{API}/{RID}", record(RID, "1.0.0", {"a.txt": b"A"}))
+    fake.add(file_url(RID, "a.txt"), http_error("a", 500))
+    with pytest.raises(ZenodoException, match="No complete local copy"):
+        fetch_record(RID, tmp_path)
+    assert entries(tmp_path) == [legacy.name, f"{legacy.name}/a.txt"]
+
+
+def test_failed_move_restores_the_replaced_folder(fake, monkeypatch, tmp_path):
+    legacy = make_folder(tmp_path / f"{RID}_v1.0.0", {"a.txt": b""})
+    serve_record(fake, RID, "1.0.0", {"a.txt": b"A"})
+    rename = zenodo.Path.rename
+
+    def failing(self, target):
+        if ".tmp." in self.name and not self.name.endswith(".old"):
+            raise PermissionError("no")
+        return rename(self, target)
+
+    monkeypatch.setattr(zenodo.Path, "rename", failing)
+    with pytest.raises(ZenodoException):
+        fetch_record(RID, tmp_path)
+    assert entries(tmp_path) == [legacy.name, f"{legacy.name}/a.txt"]
+
+
+def test_complete_folder_is_trusted(fake, tmp_path):
+    """E.g. if the user deleted files they do not need."""
+    make_folder(tmp_path / f"{RID}_v1.0.0", {"b.txt": b"B"}, marker=True)
+    serve_record(fake, RID, "1.0.0", {"a.txt": b"A", "b.txt": b"B"})
+    fetch_record(RID, tmp_path)
+    assert fake.calls == [f"{API}/{RID}"]
+
+
+def test_concurrently_created_folder_is_used(fake, monkeypatch, tmp_path):
+    serve_record(fake, RID, "1.0.0", {"a.txt": b"A"})
+    folder = tmp_path / f"{RID}_v1.0.0"
+    download = zenodo._download_verified
+
+    def slow(*args):
+        download(*args)
+        make_folder(folder, {"a.txt": b"A", "other": b""}, marker=True)
+
+    monkeypatch.setattr(zenodo, "_download_verified", slow)
+    assert fetch_record(RID, tmp_path) == folder
+    assert entries(folder) == ["a.txt", "other"]
+    assert len(list(tmp_path.iterdir())) == 1
 
 
 def test_fetch_record_is_cached_per_process(fake, tmp_path):
@@ -662,7 +826,17 @@ def test_offline_with_local_copy_gives_up_quickly(fake, sleeps, tmp_path, old_co
     fake.routes = {f"{API}/{RID}": [URLError("offline")]}
     assert fetch_record(RID, tmp_path) == old_copy
     assert len(sleeps) == zenodo.UPDATE_CHECK_RETRIES
-    assert sum(sleeps) <= zenodo.UPDATE_CHECK_MAX_WAIT
+    assert sum(sleeps) <= zenodo.UPDATE_MAX_WAIT
+
+
+@pytest.mark.parametrize("retry_after", [None, "60"])
+def test_failing_update_gives_up_quickly(fake, sleeps, tmp_path, old_copy, retry_after):
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    url = file_url(RID, "a.txt")
+    fake.routes[url] = [http_error(url, 429, headers=headers)]
+    assert fetch_record(RID, tmp_path) == old_copy
+    assert fake.count(url) <= zenodo.UPDATE_DOWNLOAD_RETRIES + 1
+    assert sum(sleeps) <= zenodo.UPDATE_DOWNLOAD_RETRIES * zenodo.UPDATE_MAX_WAIT
 
 
 def test_certificate_errors_are_not_retried(fake, sleeps, tmp_path):

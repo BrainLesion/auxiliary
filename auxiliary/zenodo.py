@@ -79,11 +79,16 @@ MAX_BACKOFF = 120.0  # seconds; also the longest wait a server may ask for
 MAX_EXTRA_JITTER = 1.0  # seconds, added on top of a server-requested wait
 CHECKSUM_RETRIES = 2  # full re-downloads after a checksum mismatch
 
-# When a local copy exists, Zenodo is only asked whether there is a newer
-# version. Give up on that quickly instead of blocking e.g. offline users.
-UPDATE_CHECK_TIMEOUT = 15
+# When a local copy exists, give up on checking for and downloading a newer
+# version quickly, instead of blocking e.g. offline users.
+UPDATE_TIMEOUT = 15
 UPDATE_CHECK_RETRIES = 1
-UPDATE_CHECK_MAX_WAIT = 10.0
+UPDATE_DOWNLOAD_RETRIES = 3
+UPDATE_MAX_WAIT = 10.0
+
+# Written into every completely downloaded record folder. Distinguishes it from
+# unrelated folders and from ones that older downloaders left incomplete.
+MARKER_NAME = ".zenodo-complete"
 
 PROGRESS_INTERVAL = 0.1  # seconds between updates of the progress line
 PROGRESS_LOG_INTERVAL = 30.0  # seconds between progress logs without a terminal
@@ -425,6 +430,7 @@ class _Transfer:
         md5: Optional[str],
         what: str,
         progress: _Progress,
+        timeout: float = REQUEST_TIMEOUT,
     ):
         self.url = url
         self.file = file
@@ -432,6 +438,7 @@ class _Transfer:
         self.server_md5: Optional[str] = None  # what Zenodo says it is sending
         self.what = what
         self.progress = progress
+        self.timeout = timeout
         self.received = 0
         self.md5 = hashlib.md5()
 
@@ -445,7 +452,7 @@ class _Transfer:
 
     def attempt(self) -> None:
         try:
-            response = _open(self.url, offset=self.received)
+            response = _open(self.url, timeout=self.timeout, offset=self.received)
         except HTTPError as e:
             if e.code == 416 and self.received:  # cannot resume from here
                 self.restart()
@@ -494,18 +501,28 @@ class _Transfer:
 
 
 def _download_verified(
-    url: str, destination: Path, md5: Optional[str], what: str, progress: _Progress
+    url: str,
+    destination: Path,
+    md5: Optional[str],
+    what: str,
+    progress: _Progress,
+    is_update: bool = False,
 ) -> None:
-    """Download ``url`` to ``destination``; return only if its MD5 is correct."""
+    """Download ``url`` to ``destination``; return only if its MD5 is correct.
+
+    With ``is_update``, give up quickly because there is a local copy.
+    """
     attempt = 0
     while True:
         with _file_errors(f"write {what}"), open(destination, "wb") as f:
-            transfer = _Transfer(url, f, md5, what, progress)
+            timeout = UPDATE_TIMEOUT if is_update else REQUEST_TIMEOUT
+            transfer = _Transfer(url, f, md5, what, progress, timeout)
             _with_retry(
                 transfer.attempt,
                 what,
                 progress,
-                retries=MAX_RETRIES,
+                retries=UPDATE_DOWNLOAD_RETRIES if is_update else MAX_RETRIES,
+                max_wait=UPDATE_MAX_WAIT if is_update else MAX_BACKOFF,
                 position=lambda: transfer.received,
             )
         digest = transfer.md5.hexdigest()
@@ -621,21 +638,32 @@ def fetch_record(
     error, checksum mismatch, disk full, ...), the latest local version is used
     (with a warning).
 
+    Only folders this function completed, or whose name ends in a plain version
+    number such as ``_v1.0.0`` (created by older downloaders), count as local
+    versions. A folder of an older downloader that is visibly incomplete is
+    downloaded again.
+
     Records without a version are stored under the ID of their latest version.
 
     Results are cached for the lifetime of the process, so calling this once
     per subject in a loop only contacts Zenodo once.
 
     Args:
-        record_id: The Zenodo record ID. Any version's ID works: Zenodo
-            redirects to the latest version.
+        record_id: The Zenodo record ID. Use the ID that represents all
+            versions ("Cite all versions" on Zenodo) to receive updates; the ID
+            of a specific version always refers to that version.
         target_dir: The folder that holds the versioned record folders.
         folder_prefix: Name prefix of the versioned folders. Defaults to
             ``record_id``. Set it to keep using folders created by older
-            downloaders (e.g. ``"weights"`` for ``weights_v1.0.0``).
+            downloaders (e.g. ``"weights"`` for ``weights_v1.0.0``). Records
+            sharing a ``target_dir`` need different prefixes.
         label: A human-readable name for log and error messages.
         extract_archives: Whether to extract ``.zip`` files (including zips
-            nested in them) after downloading, deleting the archives.
+            nested in them) after downloading, deleting the archives. Nested
+            zips are extracted into the folder that contains them. This only
+            applies when a version is downloaded, not to one that is already
+            present; to have a record in both forms, use two different
+            ``folder_prefix`` values.
         verbosity: 0 for warnings only, 1 for a progress line, 2 to log details.
 
     Returns:
@@ -675,28 +703,36 @@ def _fetch_record_uncached(
         local = _latest_local_folder(target_dir, folder_prefix)
 
     try:
-        version, files = _get_record(
-            record_id, progress, update_check=local is not None
-        )
+        version, files = _get_record(record_id, progress, is_update=local is not None)
         # The version is remote input: keep it from adding path components.
         version = re.sub(r"[^\w.+-]", "_", version)
         folder = target_dir / f"{folder_prefix}_v{version}"
         with _file_errors(f"read {folder}"):
             present = _is_populated(folder)
-        if present:
+            complete = present and (
+                _has_marker(folder) or _looks_complete(folder, files, extract_archives)
+            )
+        if complete:
             progress.info(f"Latest {label} ({version}) already present: {folder}")
             return folder
 
-        if local is None:
+        if present:
+            progress.warning(f"{folder} is incomplete; downloading {label} again")
+            if local == folder:
+                local = None  # known to be broken, so not a usable fallback
+        elif local is None:
             progress.info(f"{label} not found locally. Downloading version {version}")
         else:
             progress.info(f"New version of {label} ({version}). Replacing {local.name}")
         with _file_errors(f"store {label} in {target_dir}"):
-            _download_record(files, folder, extract_archives, progress)
+            _download_record(
+                files, folder, extract_archives, progress, is_update=local is not None
+            )
     except ZenodoException as e:
         if local is None:
             raise ZenodoException(
-                f"{label} not found locally and could not be downloaded: {e}"
+                f"No complete local copy of {label} found, and it could not be "
+                f"downloaded: {e}"
             ) from e
         progress.warning(f"{e}. Using the local copy of {label}: {local}")
         return local
@@ -709,14 +745,14 @@ def _fetch_record_uncached(
 
 
 def _get_record(
-    record_id: str, progress: _Progress, update_check: bool = False
+    record_id: str, progress: _Progress, is_update: bool = False
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Return ``(version, files)`` for the latest version of the record.
 
-    With ``update_check``, give up quickly because there is a local copy.
+    With ``is_update``, give up quickly because there is a local copy.
     """
     url = f"{ZENODO_API_URL}/{record_id}"
-    timeout = UPDATE_CHECK_TIMEOUT if update_check else REQUEST_TIMEOUT
+    timeout = UPDATE_TIMEOUT if is_update else REQUEST_TIMEOUT
 
     def get() -> bytes:
         with _open(url, timeout=timeout) as response:
@@ -726,8 +762,8 @@ def _get_record(
         get,
         f"record {record_id}",
         progress,
-        retries=UPDATE_CHECK_RETRIES if update_check else MAX_RETRIES,
-        max_wait=UPDATE_CHECK_MAX_WAIT if update_check else MAX_BACKOFF,
+        retries=UPDATE_CHECK_RETRIES if is_update else MAX_RETRIES,
+        max_wait=UPDATE_MAX_WAIT if is_update else MAX_BACKOFF,
     )
     try:
         data = json.loads(body)
@@ -769,8 +805,12 @@ def _download_record(
     folder: Path,
     extract_archives: bool,
     progress: _Progress,
+    is_update: bool = False,
 ) -> None:
-    """Download all files into ``folder``, staged in a temporary folder."""
+    """Download all files into ``folder``, staged in a temporary folder.
+
+    An existing ``folder`` without a marker is replaced.
+    """
     folder.parent.mkdir(parents=True, exist_ok=True)
     if all(file["size"] is not None for file in files):
         progress.total = sum(file["size"] for file in files)
@@ -781,6 +821,8 @@ def _download_record(
                 f"{_format_size(progress.total)} needed, {_format_size(free)} free"
             )
 
+    # Archives last, so that extracting them can detect all name clashes.
+    files = sorted(files, key=lambda file: _is_zip(file["key"]))
     staging = Path(tempfile.mkdtemp(dir=folder.parent, prefix=f".{folder.name}.tmp."))
     try:
         for file in files:
@@ -788,28 +830,51 @@ def _download_record(
             destination.parent.mkdir(parents=True, exist_ok=True)
             what = f"'{file['key']}'"
             progress.info(f"Downloading {what} ...")
-            _download_verified(file["url"], destination, file["md5"], what, progress)
-            if extract_archives and destination.suffix.lower() == ".zip":
+            _download_verified(
+                file["url"], destination, file["md5"], what, progress, is_update
+            )
+            if extract_archives and _is_zip(file["key"]):
                 progress.info(f"Extracting {what} ...")
                 progress.status(f"extracting {what} ...")
                 try:
-                    _extract_zip(destination, staging)
+                    _extract_zip(destination, destination.parent)
                 except _ZIP_ERRORS as e:
                     raise ZenodoException(f"Could not extract {what}: {e}") from e
 
-        _make_readable(staging, 0o755)
-        if folder.is_dir() and not _is_populated(folder):
-            folder.rmdir()  # left behind by an older downloader
-        try:
-            staging.rename(folder)
-        except OSError:
-            if not _is_populated(folder):
-                raise
-            progress.info(f"{folder} was created concurrently; using it")
+        (staging / MARKER_NAME).write_text("Downloaded by auxiliary.zenodo\n")
+        for parent, _, names in os.walk(staging):
+            _make_readable(Path(parent), 0o755)
+            for name in names:
+                _make_readable(Path(parent, name), 0o644)
+        _publish(staging, folder, progress)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     progress.finish()
     progress.info(f"Stored in {folder}")
+
+
+def _publish(staging: Path, folder: Path, progress: _Progress) -> None:
+    """Move ``staging`` to ``folder``, replacing it unless it has a marker."""
+    replaced = None
+    if folder.exists() and not _has_marker(folder):
+        # Left behind by an older downloader. Restored if the move fails.
+        replaced = staging.with_name(f"{staging.name}.old")
+        folder.rename(replaced)
+    try:
+        staging.rename(folder)
+    except OSError:
+        if _has_marker(folder):
+            progress.info(f"{folder} was created concurrently; using it")
+        else:
+            if replaced is not None:
+                replaced.rename(folder)
+            raise
+    if replaced is not None:
+        shutil.rmtree(replaced, ignore_errors=True)
+
+
+def _is_zip(name: str) -> bool:
+    return name.lower().endswith(".zip")
 
 
 def _safe_join(base: Path, name: str) -> Path:
@@ -822,23 +887,53 @@ def _safe_join(base: Path, name: str) -> Path:
 
 
 def _extract_zip(zip_path: Path, folder: Path) -> None:
-    """Extract ``zip_path`` into ``folder``, then any zips nested in it."""
+    """Extract ``zip_path`` into ``folder``, then nested zips next to themselves.
+
+    Raises:
+        ZenodoException: If a file would overwrite a different one.
+    """
     # Move the archive aside, in case it contains a file with its own name.
     archive = zip_path.with_name(f".extracting.{zip_path.name}")
     zip_path.rename(archive)
     with zipfile.ZipFile(archive) as z:
-        for name in z.namelist():
-            _safe_join(folder, name)
+        for member in z.infolist():
+            path = _safe_join(folder, member.filename)
+            if (
+                not member.is_dir()
+                and path.exists()
+                and not _is_os_metadata(member.filename)
+                and not _has_content(path, member)
+            ):
+                raise ZenodoException(
+                    f"'{zip_path.name}' would overwrite another file of the record: "
+                    f"{member.filename!r}"
+                )
         z.extractall(folder)
     archive.unlink()
-    for nested in sorted(folder.rglob("*.zip")):
+    for nested in sorted(p for p in folder.rglob("*") if _is_zip(p.name)):
         if nested.is_file():
-            _extract_zip(nested, folder)
+            _extract_zip(nested, nested.parent)
+
+
+def _is_os_metadata(name: str) -> bool:
+    """Files macOS adds to zips. They often clash, but nobody needs them."""
+    return name.startswith("__MACOSX/") or name.split("/")[-1] == ".DS_Store"
+
+
+def _has_content(path: Path, member: zipfile.ZipInfo) -> bool:
+    """Whether the file ``path`` has the same content as a zip member."""
+    if not path.is_file() or path.stat().st_size != member.file_size:
+        return False
+    crc = 0
+    with open(path, "rb") as f:
+        while chunk := f.read(CHUNK_SIZE):
+            crc = zlib.crc32(chunk, crc)
+    return crc == member.CRC
 
 
 def _version_key(version: str) -> Tuple[int, Tuple]:
-    """Sort key for versions: numeric versions (``1.10.0``) by number,
-    anything else after them alphabetically."""
+    """Sort key for versions: numeric versions (``1.10.0``) by number. All
+    others sort alphabetically and before (i.e. older than) any numeric one."""
     parts = version.lstrip("vV").split(".")
     try:
         return (1, tuple(int(p) for p in parts))
@@ -850,15 +945,47 @@ def _is_populated(folder: Path) -> bool:
     return folder.is_dir() and any(folder.iterdir())
 
 
+def _has_marker(folder: Path) -> bool:
+    return (folder / MARKER_NAME).is_file()
+
+
+def _looks_complete(
+    folder: Path, files: List[Dict[str, Any]], extract_archives: bool
+) -> bool:
+    """Whether a folder without a marker shows no sign of an aborted download.
+
+    Older downloaders deleted a record's zips after extracting them, so one that
+    is still there means that they were interrupted. Files missing from an
+    extracted zip cannot be detected.
+    """
+    for file in files:
+        path = _safe_join(folder, file["key"])
+        if extract_archives and _is_zip(file["key"]):
+            if path.is_file():
+                return False
+        elif not path.is_file() or file["size"] not in (None, path.stat().st_size):
+            return False
+    return True
+
+
 def _latest_local_folder(target_dir: Path, folder_prefix: str) -> Optional[Path]:
-    """The non-empty ``{folder_prefix}_v*`` folder with the highest version."""
+    """The ``{folder_prefix}_v*`` folder with the highest version.
+
+    Old versions get deleted, so this must not return unrelated folders such as
+    ``weights_validation``: without a marker, a plain version number is required.
+    """
     if not target_dir.is_dir():
         return None
     prefix = f"{folder_prefix}_v"
     candidates = [
         p
         for p in target_dir.iterdir()
-        if p.name.startswith(prefix) and _is_populated(p)
+        if p.name.startswith(prefix)
+        and _is_populated(p)
+        and (
+            _has_marker(p)
+            or re.fullmatch(r"[vV]?\d+(\.\d+)*", p.name[len(prefix) :], re.ASCII)
+        )
     ]
     if not candidates:
         return None

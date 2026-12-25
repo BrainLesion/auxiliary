@@ -114,6 +114,7 @@ windowed_image = normalizer.normalize(image_array)
 from auxiliary.zenodo import fetch_record, download_file
 
 # Keep the latest version of a record in weights/<record_id>_v<version>/.
+# Use the record ID for all versions; the ID of a specific version never receives updates.
 # Downloads only when missing or outdated; falls back to the local copy if Zenodo is unreachable.
 weights_dir = fetch_record("16535633", "weights", label="SynthStrip weights")
 
@@ -137,6 +138,7 @@ Set `verbosity=0` to only see warnings, or `verbosity=2` to log every step. With
 - **Verified:** a download only succeeds if its MD5 matches. Corrupt files are downloaded again, and files without a checksum are refused.
 - **Retried:** rate limiting (HTTP 429, honouring `Retry-After`), server errors and dropped connections are retried, resuming where the download stopped.
 - **Safe:** files are staged in a temporary location, so a failed download never leaves partial files behind or replaces a working local copy.
+- **Local versions:** existing `<prefix>_v1.0.0` folders of older downloaders are reused, or downloaded again if they are visibly incomplete. Other folders are never touched.
 - **Errors:** every failure (network, checksum, disk full, missing permissions, ...) raises `ZenodoException`. `fetch_record` only raises it if there is no local copy to fall back to.
 
 ## Citation
