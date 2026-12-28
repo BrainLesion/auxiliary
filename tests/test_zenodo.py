@@ -214,6 +214,18 @@ def test_delay_full_jitter_bounds(monkeypatch, attempt):
     assert delay == upper
 
 
+@pytest.mark.parametrize("name", ["Retry_After", "X_RateLimit_Reset"])
+@pytest.mark.parametrize("remaining, waits", [("0", True), ("132", False)])
+def test_delay_only_follows_exhausted_rate_limit(monkeypatch, name, remaining, waits):
+    # Zenodo sends these headers with every response, not only with HTTP 429.
+    monkeypatch.setattr(zenodo.random, "uniform", lambda a, b: 0)
+    value = "60" if name == "Retry_After" else str(time.time() + 60)
+    delay = zenodo._retry_delay(
+        0, headers(**{name: value, "X_RateLimit_Remaining": remaining})
+    )
+    assert delay == pytest.approx(60 if waits else 0, abs=1)
+
+
 def test_delay_refuses_waits_above_maximum():
     with pytest.raises(ZenodoException, match="wait"):
         zenodo._retry_delay(0, headers(Retry_After=str(zenodo.MAX_BACKOFF + 1)))
@@ -383,6 +395,14 @@ def test_fetch_record_extracts_nested_zips(fake, tmp_path):
     serve_record(fake, RID, "1.0.0", {"bundle.zip": outer})
     folder = fetch_record(RID, tmp_path)
     assert entries(folder) == ["readme.txt", "weights", "weights/model.pt"]
+
+
+def test_macos_metadata_of_nested_zips_is_not_extracted(fake, tmp_path):
+    inner = zip_bytes({"model.pt": b"W"})
+    outer = zip_bytes({"inner.zip": inner, "__MACOSX/._inner.zip": b"x"})
+    serve_record(fake, RID, "1.0.0", {"w.zip": outer})
+    folder = fetch_record(RID, tmp_path)
+    assert (folder / "model.pt").read_bytes() == b"W"
 
 
 def test_fetch_record_can_keep_archives(fake, tmp_path):
@@ -561,6 +581,36 @@ def test_incomplete_legacy_folder_is_not_a_fallback(fake, sleeps, tmp_path):
     with pytest.raises(ZenodoException, match="No complete local copy"):
         fetch_record(RID, tmp_path)
     assert entries(tmp_path) == [legacy.name, f"{legacy.name}/a.txt"]
+
+
+@pytest.fixture
+def complete_and_partial(tmp_path):
+    """A complete old version next to a newer one that was interrupted."""
+    return (
+        make_folder(tmp_path / f"{RID}_v1.0.0", {"a.txt": b"old"}),
+        make_folder(tmp_path / f"{RID}_v1.1.0", {"a.txt": b""}),
+    )
+
+
+def test_older_version_is_the_fallback_for_an_incomplete_one(
+    fake, sleeps, tmp_path, complete_and_partial
+):
+    complete, _ = complete_and_partial
+    fake.add(f"{API}/{RID}", record(RID, "1.1.0", {"a.txt": b"A"}))
+    url = file_url(RID, "a.txt")
+    fake.add(url, http_error(url, 500))
+    assert fetch_record(RID, tmp_path) == complete
+    assert (complete / "a.txt").read_bytes() == b"old"
+
+
+def test_older_version_is_deleted_after_repairing_an_incomplete_one(
+    fake, tmp_path, complete_and_partial
+):
+    complete, partial = complete_and_partial
+    serve_record(fake, RID, "1.1.0", {"a.txt": b"A"})
+    assert fetch_record(RID, tmp_path) == partial
+    assert (partial / "a.txt").read_bytes() == b"A"
+    assert not complete.exists()
 
 
 def test_failed_move_restores_the_replaced_folder(fake, monkeypatch, tmp_path):

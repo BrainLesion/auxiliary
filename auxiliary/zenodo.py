@@ -298,14 +298,19 @@ def _retry_delay(
     """How long to wait before retry number ``attempt + 1``.
 
     Prefers what the server asks for (``Retry-After``, then
-    ``X-RateLimit-Reset``) plus a little jitter; otherwise exponential backoff
-    with full jitter, so concurrent clients do not retry in lockstep.
+    ``X-RateLimit-Reset``) plus a little jitter, unless requests remain in the
+    current rate limit window; otherwise exponential backoff with full jitter,
+    so concurrent clients do not retry in lockstep.
 
     Raises:
         ZenodoException: If the server asks to wait longer than ``max_wait``.
     """
     requested = None
-    if headers is not None:
+    # Zenodo sends these headers with every response, so they only ask for a wait
+    # if no requests remain (or the server does not say).
+    if headers is not None and (
+        (headers.get("X-RateLimit-Remaining") or "0").strip() == "0"
+    ):
         requested = _parse_retry_after(headers.get("Retry-After"))
         if requested is None:
             requested = _parse_rate_limit_reset(headers.get("X-RateLimit-Reset"))
@@ -719,7 +724,10 @@ def _fetch_record_uncached(
         if present:
             progress.warning(f"{folder} is incomplete; downloading {label} again")
             if local == folder:
-                local = None  # known to be broken, so not a usable fallback
+                with _file_errors(f"read {target_dir}"):
+                    local = _latest_local_folder(
+                        target_dir, folder_prefix, exclude=folder
+                    )
         elif local is None:
             progress.info(f"{label} not found locally. Downloading version {version}")
         else:
@@ -910,7 +918,9 @@ def _extract_zip(zip_path: Path, folder: Path) -> None:
                 )
         z.extractall(folder)
     archive.unlink()
-    for nested in sorted(p for p in folder.rglob("*") if _is_zip(p.name)):
+    for nested in sorted(
+        p for p in folder.rglob("*") if _is_zip(p.name) and not p.name.startswith("._")
+    ):
         if nested.is_file():
             _extract_zip(nested, nested.parent)
 
@@ -968,7 +978,9 @@ def _looks_complete(
     return True
 
 
-def _latest_local_folder(target_dir: Path, folder_prefix: str) -> Optional[Path]:
+def _latest_local_folder(
+    target_dir: Path, folder_prefix: str, exclude: Optional[Path] = None
+) -> Optional[Path]:
     """The ``{folder_prefix}_v*`` folder with the highest version.
 
     Old versions get deleted, so this must not return unrelated folders such as
@@ -981,6 +993,7 @@ def _latest_local_folder(target_dir: Path, folder_prefix: str) -> Optional[Path]
         p
         for p in target_dir.iterdir()
         if p.name.startswith(prefix)
+        and p != exclude
         and _is_populated(p)
         and (
             _has_marker(p)
