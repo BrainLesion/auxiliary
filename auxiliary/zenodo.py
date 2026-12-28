@@ -737,6 +737,12 @@ def _fetch_record_uncached(
                 files, folder, extract_archives, progress, is_update=local is not None
             )
     except ZenodoException as e:
+        with _file_errors(f"read {target_dir}"):
+            if local is None or not _is_populated(local):
+                # Another process may have downloaded or updated the record.
+                local = _latest_local_folder(target_dir, folder_prefix)
+                if local is not None and not _has_marker(local):
+                    local = None
         if local is None:
             raise ZenodoException(
                 f"No complete local copy of {label} found, and it could not be "
