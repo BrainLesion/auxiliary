@@ -49,7 +49,7 @@ import zlib
 from collections import deque
 from datetime import timezone
 from email.message import Message
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Callable, Deque, Dict, Iterator, List, Optional
 from typing import Tuple, Union
 from urllib.error import HTTPError
@@ -576,7 +576,7 @@ def download_file(
         verbosity: 0 for warnings only, 1 for a progress line, 2 to log details.
 
     Returns:
-        Path: ``destination``.
+        Path: The absolute path of ``destination``.
 
     Raises:
         ZenodoException: If the download fails after all retries, the file
@@ -586,7 +586,7 @@ def download_file(
     """
     if md5 is not None and _parse_md5(md5) is None:
         raise ValueError(f"Not an MD5 hex digest: {md5!r}")
-    destination = Path(destination)
+    destination = Path(destination).absolute()
 
     with _file_errors(f"save {destination}"), _Progress(
         destination.name, verbosity
@@ -615,8 +615,8 @@ def download_file(
 # Records
 # --------------------------------------------------------------------------
 
-# Process-level cache: (record_id, target_dir, folder_prefix) -> resolved path
-_cache: Dict[Tuple[str, str, str], Path] = {}
+# Process-level cache: (record_id, absolute target_dir, folder_prefix) -> folder
+_cache: Dict[Tuple[str, Path, str], Path] = {}
 _cache_lock = threading.Lock()
 
 
@@ -672,15 +672,17 @@ def fetch_record(
         verbosity: 0 for warnings only, 1 for a progress line, 2 to log details.
 
     Returns:
-        Path: The folder containing the record's files.
+        Path: The absolute path of the folder containing the record's files.
 
     Raises:
         ZenodoException: If the record is not available locally and cannot
             be downloaded.
     """
-    target_dir = Path(target_dir)
-    folder_prefix = folder_prefix or str(record_id)
-    key = (str(record_id), str(target_dir.resolve()), folder_prefix)
+    # Absolute, so that results stay valid if the working directory changes. The
+    # prefix may contain folders ("models/weights"), which belong to target_dir.
+    base = Path(target_dir, folder_prefix or str(record_id)).absolute()
+    target_dir, folder_prefix = base.parent, base.name
+    key = (str(record_id), target_dir, folder_prefix)
 
     with _cache_lock:
         cached = _cache.get(key)
@@ -843,6 +845,10 @@ def _download_record(
             destination = _safe_join(staging, file["key"])
             destination.parent.mkdir(parents=True, exist_ok=True)
             what = f"'{file['key']}'"
+            if destination.exists():  # e.g. "A.txt" and "a.txt" on Windows or macOS
+                raise ZenodoException(
+                    f"{what} would overwrite another file of the record"
+                )
             progress.info(f"Downloading {what} ...")
             _download_verified(
                 file["url"], destination, file["md5"], what, progress, is_update
@@ -856,10 +862,8 @@ def _download_record(
                     raise ZenodoException(f"Could not extract {what}: {e}") from e
 
         (staging / MARKER_NAME).write_text("Downloaded by auxiliary.zenodo\n")
-        for parent, _, names in os.walk(staging):
-            _make_readable(Path(parent), 0o755)
-            for name in names:
-                _make_readable(Path(parent, name), 0o644)
+        for path in (staging, *staging.rglob("*")):
+            _make_readable(path, 0o755 if path.is_dir() else 0o644)
         _publish(staging, folder, progress)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -892,12 +896,16 @@ def _is_zip(name: str) -> bool:
 
 
 def _safe_join(base: Path, name: str) -> Path:
-    """Join ``name`` (from remote metadata) onto ``base``, refusing to escape it."""
-    base = base.resolve()
-    path = (base / name).resolve()
-    if path == base or base not in path.parents:
+    """Join ``name`` (from remote metadata) onto ``base``, refusing to escape it.
+
+    Only looks at the name, without resolving symlinks: users may have replaced
+    files of a local copy with links to a shared location.
+    """
+    path = Path(name)
+    # The anchor is a leading slash or, on Windows, also a drive such as "C:".
+    if path.anchor or ".." in path.parts or not path.parts:
         raise ZenodoException(f"Unsafe file name in Zenodo record: {name!r}")
-    return path
+    return base / path
 
 
 def _extract_zip(zip_path: Path, folder: Path) -> None:
@@ -911,6 +919,13 @@ def _extract_zip(zip_path: Path, folder: Path) -> None:
     zip_path.rename(archive)
     with zipfile.ZipFile(archive) as z:
         for member in z.infolist():
+            if z.getinfo(member.filename) is not member:
+                continue  # replaced by a later entry with the same name
+            # Some Windows tools wrongly use backslashes, which other systems
+            # would take for a part of the file name.
+            member.filename = member.filename.replace("\\", "/")
+            if not PurePosixPath(member.filename).parts:
+                continue  # "./", the root folder of the archive
             path = _safe_join(folder, member.filename)
             if (
                 not member.is_dir()
@@ -922,7 +937,9 @@ def _extract_zip(zip_path: Path, folder: Path) -> None:
                     f"'{zip_path.name}' would overwrite another file of the record: "
                     f"{member.filename!r}"
                 )
-        z.extractall(folder)
+            # One by one, to also detect clashes within the archive, e.g. of
+            # "A.txt" and "a.txt" on Windows or macOS.
+            z.extract(member, folder)
     archive.unlink()
     for nested in sorted(
         p for p in folder.rglob("*") if _is_zip(p.name) and not p.name.startswith("._")
@@ -933,7 +950,8 @@ def _extract_zip(zip_path: Path, folder: Path) -> None:
 
 def _is_os_metadata(name: str) -> bool:
     """Files macOS adds to zips. They often clash, but nobody needs them."""
-    return name.startswith("__MACOSX/") or name.split("/")[-1] == ".DS_Store"
+    path = PurePosixPath(name)  # zips use forward slashes on every system
+    return path.parts[0] == "__MACOSX" or path.name == ".DS_Store"
 
 
 def _has_content(path: Path, member: zipfile.ZipInfo) -> bool:

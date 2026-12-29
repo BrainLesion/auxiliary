@@ -484,18 +484,98 @@ def test_fetch_record_retries_rate_limited_metadata(fake, sleeps, tmp_path):
     assert len(sleeps) == 1
 
 
-def test_fetch_record_rejects_path_traversal(fake, tmp_path):
-    serve_record(fake, RID, "1.0.0", {"../evil.txt": b"x"})
+@pytest.mark.parametrize("name", ["../evil.txt", "a/../../evil.txt", "/evil.txt", "."])
+def test_fetch_record_rejects_path_traversal(fake, tmp_path, name):
+    serve_record(fake, RID, "1.0.0", {name: b"x"})
     with pytest.raises(ZenodoException, match="Unsafe"):
         fetch_record(RID, tmp_path / "target")
     assert not (tmp_path / "evil.txt").exists()
 
 
-def test_fetch_record_rejects_zip_slip(fake, tmp_path):
-    serve_record(fake, RID, "1.0.0", {"bad.zip": zip_bytes({"../../evil.txt": b"x"})})
+@pytest.mark.parametrize("name", ["../../evil.txt", "..\\..\\evil.txt", "/evil.txt"])
+def test_fetch_record_rejects_zip_slip(fake, tmp_path, name):
+    serve_record(fake, RID, "1.0.0", {"bad.zip": zip_bytes({name: b"x"})})
     with pytest.raises(ZenodoException, match="Unsafe"):
         fetch_record(RID, tmp_path / "target")
     assert not (tmp_path / "evil.txt").exists()
+
+
+def test_zip_with_entry_for_its_root_folder(fake, tmp_path):
+    files = {"w.zip": zip_bytes({"./": b"", "./model.pt": b"W"})}
+    serve_record(fake, RID, "1.0.0", files)
+    assert entries(fetch_record(RID, tmp_path)) == ["model.pt"]
+
+
+def test_zip_with_backslashes(fake, tmp_path):
+    files = {"w.zip": zip_bytes({"fold0\\model.pt": b"W"})}
+    serve_record(fake, RID, "1.0.0", files)
+    assert entries(fetch_record(RID, tmp_path)) == ["fold0", "fold0/model.pt"]
+
+
+def test_zip_with_repeated_entry_uses_the_last_one(fake, tmp_path):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        z.writestr("a.txt", b"old")
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            z.writestr("a.txt", b"new")
+    serve_record(fake, RID, "1.0.0", {"w.zip": buffer.getvalue()})
+    assert (fetch_record(RID, tmp_path) / "a.txt").read_bytes() == b"new"
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"A.txt": b"1", "a.txt": b"2"},
+        {"w.zip": zip_bytes({"A.txt": b"1", "a.txt": b"2"})},
+    ],
+)
+def test_names_differing_in_case_are_never_lost(fake, tmp_path, files):
+    (tmp_path / "CASE").touch()
+    case_insensitive = (tmp_path / "case").exists()
+    serve_record(fake, RID, "1.0.0", files)
+    if case_insensitive:  # by default on Windows and macOS
+        with pytest.raises(ZenodoException, match="would overwrite"):
+            fetch_record(RID, tmp_path)
+    else:
+        assert entries(fetch_record(RID, tmp_path)) == ["A.txt", "a.txt"]
+
+
+def test_symlinked_files_of_a_local_copy_are_accepted(fake, logs, tmp_path):
+    shared = tmp_path / "shared.txt"
+    shared.write_bytes(b"A")
+    local = make_folder(tmp_path / f"{RID}_v1.0.0", {})
+    try:
+        (local / "a.txt").symlink_to(shared)
+    except OSError:  # Windows requires a special permission
+        pytest.skip("cannot create symlinks")
+    serve_record(fake, RID, "1.0.0", {"a.txt": b"A"})
+    assert fetch_record(RID, tmp_path) == local
+    assert fake.calls == [f"{API}/{RID}"]
+    assert (local / "a.txt").is_symlink()
+    assert logs == []  # no warning about falling back to the local copy
+
+
+def test_relative_paths_survive_a_directory_change(fake, monkeypatch, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    serve_record(fake, RID, "1.0.0", {"a.txt": b"A"})
+    fake.add(URL, DATA)
+    monkeypatch.chdir(tmp_path)
+    folder = fetch_record(RID, "weights")
+    file = download_file(URL, "w.model")
+    monkeypatch.chdir(other)
+    assert entries(folder) == ["a.txt"]
+    assert file.read_bytes() == DATA
+    assert fetch_record(RID, tmp_path / "weights").samefile(folder)
+
+
+def test_folder_prefix_may_contain_folders(fake, sleeps, tmp_path):
+    serve_record(fake, RID, "1.0.0", {"a.txt": b"A"})
+    folder = fetch_record(RID, tmp_path, folder_prefix="models/weights")
+    assert folder == tmp_path / "models" / "weights_v1.0.0"
+    zenodo.clear_cache()
+    fake.routes = {f"{API}/{RID}": [URLError("offline")]}
+    assert fetch_record(RID, tmp_path, folder_prefix="models/weights") == folder
 
 
 def test_fetch_record_folder_prefix_reuses_existing_folders(fake, tmp_path):
