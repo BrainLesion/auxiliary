@@ -87,7 +87,9 @@ UPDATE_DOWNLOAD_RETRIES = 3
 UPDATE_MAX_WAIT = 10.0
 
 # Written into every completely downloaded record folder. Distinguishes it from
-# unrelated folders and from ones that older downloaders left incomplete.
+# unrelated folders and from ones that older downloaders left incomplete. Contains
+# the folder prefix, because the folder name can be ambiguous: "model_v2_v1.0.0"
+# also starts with "model_v".
 MARKER_NAME = ".zenodo-complete"
 
 PROGRESS_INTERVAL = 0.1  # seconds between updates of the progress line
@@ -736,7 +738,12 @@ def _fetch_record_uncached(
             progress.info(f"New version of {label} ({version}). Replacing {local.name}")
         with _file_errors(f"store {label} in {target_dir}"):
             _download_record(
-                files, folder, extract_archives, progress, is_update=local is not None
+                files,
+                folder,
+                folder_prefix,
+                extract_archives,
+                progress,
+                is_update=local is not None,
             )
     except ZenodoException as e:
         with _file_errors(f"read {target_dir}"):
@@ -819,6 +826,7 @@ def _parse_files(data: Dict[str, Any]) -> List[Dict[str, Any]]:
 def _download_record(
     files: List[Dict[str, Any]],
     folder: Path,
+    folder_prefix: str,
     extract_archives: bool,
     progress: _Progress,
     is_update: bool = False,
@@ -861,7 +869,7 @@ def _download_record(
                 except _ZIP_ERRORS as e:
                     raise ZenodoException(f"Could not extract {what}: {e}") from e
 
-        (staging / MARKER_NAME).write_text("Downloaded by auxiliary.zenodo\n")
+        (staging / MARKER_NAME).write_text(folder_prefix, encoding="utf-8")
         for path in (staging, *staging.rglob("*")):
             _make_readable(path, 0o755 if path.is_dir() else 0o644)
         _publish(staging, folder, progress)
@@ -983,6 +991,23 @@ def _has_marker(folder: Path) -> bool:
     return (folder / MARKER_NAME).is_file()
 
 
+def _is_local_version(folder: Path, folder_prefix: str) -> bool:
+    """Whether ``folder`` holds a version of the record with this prefix.
+
+    Old versions get deleted, so this must not accept the folders of other
+    records or unrelated ones such as ``weights_validation``: the marker has to
+    name the prefix. Without a marker, a plain version number is required.
+    """
+    start = f"{folder_prefix}_v"
+    if not folder.name.startswith(start) or not _is_populated(folder):
+        return False
+    if _has_marker(folder):
+        marker = (folder / MARKER_NAME).read_text(encoding="utf-8", errors="replace")
+        return marker == folder_prefix
+    version = folder.name[len(start) :]
+    return re.fullmatch(r"[vV]?\d+(\.\d+)*", version, re.ASCII) is not None
+
+
 def _looks_complete(
     folder: Path, files: List[Dict[str, Any]], extract_archives: bool
 ) -> bool:
@@ -1005,24 +1030,14 @@ def _looks_complete(
 def _latest_local_folder(
     target_dir: Path, folder_prefix: str, exclude: Optional[Path] = None
 ) -> Optional[Path]:
-    """The ``{folder_prefix}_v*`` folder with the highest version.
-
-    Old versions get deleted, so this must not return unrelated folders such as
-    ``weights_validation``: without a marker, a plain version number is required.
-    """
+    """The local copy with the highest version, if any."""
     if not target_dir.is_dir():
         return None
     prefix = f"{folder_prefix}_v"
     candidates = [
         p
         for p in target_dir.iterdir()
-        if p.name.startswith(prefix)
-        and p != exclude
-        and _is_populated(p)
-        and (
-            _has_marker(p)
-            or re.fullmatch(r"[vV]?\d+(\.\d+)*", p.name[len(prefix) :], re.ASCII)
-        )
+        if p != exclude and _is_local_version(p, folder_prefix)
     ]
     if not candidates:
         return None

@@ -127,7 +127,8 @@ def make_folder(path, files, marker=False):
     for name, data in files.items():
         (path / name).write_bytes(data)
     if marker:
-        (path / zenodo.MARKER_NAME).touch()
+        prefix = path.name.rpartition("_v")[0]
+        (path / zenodo.MARKER_NAME).write_text(prefix, encoding="utf-8")
     return path
 
 
@@ -611,6 +612,38 @@ def test_unrelated_folders_are_not_touched(fake, sleeps, tmp_path, name):
     folder = fetch_record(RID, tmp_path, folder_prefix="weights")
     assert folder.name == "weights_v3.0.0"
     assert (unrelated / "mine.txt").read_bytes() == b"M"
+
+
+@pytest.mark.parametrize(
+    "prefix, longer", [("weights", "weights_validation"), ("model", "model_v2")]
+)
+@pytest.mark.parametrize("longer_first", [True, False])
+def test_records_with_similar_prefixes_are_kept_apart(
+    fake, sleeps, tmp_path, prefix, longer, longer_first
+):
+    serve_record(fake, "1", "1.0.0", {"a.txt": b"A"})
+    serve_record(fake, "2", "1.0.0", {"b.txt": b"B"})
+    records = [("1", longer, "a.txt"), ("2", prefix, "b.txt")]
+    if not longer_first:
+        records.reverse()
+    for record_id, folder_prefix, _ in records:
+        fetch_record(record_id, tmp_path, folder_prefix=folder_prefix)
+    for _, folder_prefix, name in records:
+        assert entries(tmp_path / f"{folder_prefix}_v1.0.0") == [name]
+
+
+@pytest.mark.parametrize(
+    "prefix, longer", [("weights", "weights_validation"), ("model", "model_v2")]
+)
+def test_record_with_similar_prefix_is_not_a_fallback(
+    fake, sleeps, tmp_path, prefix, longer
+):
+    serve_record(fake, "1", "1.0.0", {"a.txt": b"A"})
+    folder = fetch_record("1", tmp_path, folder_prefix=longer)
+    fake.routes = {f"{API}/2": [URLError("offline")]}
+    with pytest.raises(ZenodoException, match="No complete local copy"):
+        fetch_record("2", tmp_path, folder_prefix=prefix)
+    assert entries(folder) == ["a.txt"]
 
 
 def test_unrelated_folder_is_not_a_fallback(fake, sleeps, tmp_path):
